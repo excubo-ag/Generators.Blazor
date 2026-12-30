@@ -2,8 +2,8 @@
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using System.Collections.Generic;
-using System.Collections.Immutable;
 using System.Linq;
+using System.Threading;
 
 namespace Excubo.Generators.Blazor
 {
@@ -27,6 +27,7 @@ namespace Excubo.Generators.Blazor
             }
         }
     }
+
     [Generator]
     public partial class KeyAnalyzer : IIncrementalGenerator
     {
@@ -47,120 +48,139 @@ namespace Excubo.Generators.Blazor
             isEnabledByDefault: true,
             description: "A key must be unique per loop iteration. Therefore, it cannot be a constant expression.");
 
-        public static void Execute(Compilation compilation, ImmutableArray<MethodDeclarationSyntax> methods, SourceProductionContext context)
+        public void Initialize(IncrementalGeneratorInitializationContext context)
         {
-            foreach (var method in methods.Where(m => m.Body != null))
-            {
-                AnalyzeRenderTreeMethod(compilation, context, method.Body!.Statements);
-            }
+            var methodDiagnostics = context.SyntaxProvider
+                .CreateSyntaxProvider(
+                    predicate: static (syntaxNode, _) => syntaxNode is MethodDeclarationSyntax method
+                        && method.Identifier.ValueText == "BuildRenderTree"
+                        && method.Body is not null,
+                    transform: static (ctx, ct) => AnalyzeMethod((MethodDeclarationSyntax)ctx.Node, ctx.SemanticModel, ct))
+                .Where(static d => !d.IsEmpty);
+
+            var lambdaDiagnostics = context.SyntaxProvider
+                .CreateSyntaxProvider(
+                    predicate: static (syntaxNode, _) => syntaxNode is ParenthesizedLambdaExpressionSyntax lambda
+                        && lambda.ParameterList.Parameters.Count == 1
+                        && lambda.ParameterList.Parameters[0].Identifier.ValueText.Contains("builder")
+                        && lambda.Body is BlockSyntax,
+                    transform: static (ctx, ct) => AnalyzeLambda((ParenthesizedLambdaExpressionSyntax)ctx.Node, ctx.SemanticModel, ct))
+                .Where(static d => !d.IsEmpty);
+
+            context.RegisterSourceOutput(methodDiagnostics, static (spc, diagnostics) => ReportDiagnostics(spc, diagnostics));
+            context.RegisterSourceOutput(lambdaDiagnostics, static (spc, diagnostics) => ReportDiagnostics(spc, diagnostics));
         }
-        public static void Execute(Compilation compilation, ImmutableArray<ParenthesizedLambdaExpressionSyntax> lambdas, SourceProductionContext context)
+
+        private static void ReportDiagnostics(SourceProductionContext context, EquatableArray<DiagnosticInfo> diagnostics)
         {
-            foreach (var lambda in lambdas)
+            foreach (var diagnostic in diagnostics)
             {
-                AnalyzeRenderTreeMethod(compilation, context, (lambda.Body as BlockSyntax)!.Statements);
+                context.ReportDiagnostic(diagnostic.ToDiagnostic());
             }
         }
 
-        private static void AnalyzeRenderTreeMethod(Compilation compilation, SourceProductionContext context, SyntaxList<StatementSyntax> statements)
+        private static EquatableArray<DiagnosticInfo> AnalyzeMethod(MethodDeclarationSyntax method, SemanticModel semanticModel, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (method.Body is null)
+            {
+                return EquatableArray<DiagnosticInfo>.Empty;
+            }
+
+            var diagnostics = new List<DiagnosticInfo>();
+            AnalyzeRenderTreeMethod(semanticModel, diagnostics, method.Body.Statements, ct);
+            return diagnostics.Count == 0 ? EquatableArray<DiagnosticInfo>.Empty : diagnostics.ToEquatableArray();
+        }
+
+        private static EquatableArray<DiagnosticInfo> AnalyzeLambda(ParenthesizedLambdaExpressionSyntax lambda, SemanticModel semanticModel, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (lambda.Body is not BlockSyntax block)
+            {
+                return EquatableArray<DiagnosticInfo>.Empty;
+            }
+
+            var diagnostics = new List<DiagnosticInfo>();
+            AnalyzeRenderTreeMethod(semanticModel, diagnostics, block.Statements, ct);
+            return diagnostics.Count == 0 ? EquatableArray<DiagnosticInfo>.Empty : diagnostics.ToEquatableArray();
+        }
+
+        private static void AnalyzeRenderTreeMethod(SemanticModel semanticModel, List<DiagnosticInfo> diagnostics, SyntaxList<StatementSyntax> statements, CancellationToken ct)
         {
             foreach (var statement in statements)
             {
+                ct.ThrowIfCancellationRequested();
                 if (statement.IsKind(SyntaxKind.ForEachStatement) || statement.IsKind(SyntaxKind.ForStatement))
                 {
-                    var for_keyword = (statement as ForEachStatementSyntax)?.ForEachKeyword ?? (statement as ForStatementSyntax)?.ForKeyword;
-                    // TODO analyze for-body and see if there are any builder*.OpenComponent / builder*.OpenElement and no builder*.SetKey()
-                    var for_body = (statement as ForEachStatementSyntax)?.Statement ?? (statement as ForStatementSyntax)?.Statement;
-                    if (for_body is not BlockSyntax for_block)
+                    var forKeyword = (statement as ForEachStatementSyntax)?.ForEachKeyword ?? (statement as ForStatementSyntax)?.ForKeyword;
+                    var forBody = (statement as ForEachStatementSyntax)?.Statement ?? (statement as ForStatementSyntax)?.Statement;
+                    if (forBody is not BlockSyntax forBlock)
                     {
                         continue;
                     }
+
                     var level = -1;
-                    var saw_key = false;
-                    AnalyzeStatements(compilation, context, for_keyword, for_block.Statements, ref level, ref saw_key);
+                    var sawKey = false;
+                    AnalyzeStatements(semanticModel, diagnostics, forKeyword, forBlock.Statements, ref level, ref sawKey, ct);
                 }
             }
         }
 
-        private static void AnalyzeStatements(Compilation compilation, SourceProductionContext context, SyntaxToken? for_keyword, SyntaxList<StatementSyntax> statements, ref int level, ref bool saw_key)
+        private static void AnalyzeStatements(SemanticModel semanticModel, List<DiagnosticInfo> diagnostics, SyntaxToken? forKeyword, SyntaxList<StatementSyntax> statements, ref int level, ref bool sawKey, CancellationToken ct)
         {
-            foreach (var invokation in statements.SelectMany(s => s.RecurseExpressions()).Select(s => s.Expression).OfType<InvocationExpressionSyntax>())
+            foreach (var invocation in statements.SelectMany(static s => s.RecurseExpressions()).Select(static s => s.Expression).OfType<InvocationExpressionSyntax>())
             {
-                AnalyzeInvokation(compilation, context, for_keyword, ref level, ref saw_key, invokation);
+                ct.ThrowIfCancellationRequested();
+                AnalyzeInvocation(semanticModel, diagnostics, forKeyword, ref level, ref sawKey, invocation, ct);
             }
         }
 
-        private static void AnalyzeInvokation(Compilation compilation, SourceProductionContext context, SyntaxToken? for_keyword, ref int level, ref bool saw_key, InvocationExpressionSyntax invokation)
+        private static void AnalyzeInvocation(SemanticModel semanticModel, List<DiagnosticInfo> diagnostics, SyntaxToken? forKeyword, ref int level, ref bool sawKey, InvocationExpressionSyntax invocation, CancellationToken ct)
         {
-            if (invokation.Expression is MemberAccessExpressionSyntax maes)
+            if (invocation.Expression is MemberAccessExpressionSyntax maes)
             {
-                if (maes.Name.ToString() == "OpenElement" || maes.Name.ToString().StartsWith("OpenComponent"))
+                var name = maes.Name.ToString();
+                if (name == "OpenElement" || name.StartsWith("OpenComponent"))
                 {
                     ++level;
                     if (level == 0)
                     {
                         // this is a top level element, we therefore have to reset whether we saw a key yet. All top-level elements/components within a loop need a key
-                        saw_key = false;
+                        sawKey = false;
                     }
                 }
-                else if (maes.Name.ToString() == "CloseElement" || maes.Name.ToString() == "CloseComponent")
+                else if (name == "CloseElement" || name == "CloseComponent")
                 {
-                    if (level == 0 && !saw_key)
+                    if (level == 0 && !sawKey)
                     {
-                        context.ReportDiagnostic(Diagnostic.Create(KeylessForeach, for_keyword!.Value.GetLocation()));
+                        diagnostics.Add(new DiagnosticInfo(KeylessForeach, forKeyword!.Value.GetLocation()));
                     }
                     --level;
                 }
-                else if (level == 0 && maes.Name.ToString() == "SetKey")
+                else if (level == 0 && name == "SetKey")
                 {
-                    if (invokation.ArgumentList.Arguments.Any() && invokation.ArgumentList.Arguments[0].Expression is LiteralExpressionSyntax les)
+                    if (invocation.ArgumentList.Arguments.Any() && invocation.ArgumentList.Arguments[0].Expression is LiteralExpressionSyntax les)
                     {
-                        context.ReportDiagnostic(Diagnostic.Create(ConstantKey, invokation.ArgumentList.Arguments[0].GetLocation(), les.Token.ValueText));
+                        diagnostics.Add(new DiagnosticInfo(ConstantKey, invocation.ArgumentList.Arguments[0].GetLocation(), les.Token.ValueText));
                     }
-                    saw_key = true;
+                    sawKey = true;
                 }
-                else if (invokation.ArgumentList.Arguments.Any(a => a.Expression is IdentifierNameSyntax ins && ins.Identifier.ToString().Contains("builder")))
+                else if (invocation.ArgumentList.Arguments.Any(static a => a.Expression is IdentifierNameSyntax ins && ins.Identifier.ValueText.Contains("builder")))
                 {
-                    var model = compilation.GetSemanticModel(invokation.SyntaxTree);
-                    var called_method = model.GetSymbolInfo(invokation);
-                    if (called_method.Symbol != null && called_method.Symbol.Kind is SymbolKind.Method)
+                    var model = invocation.SyntaxTree == semanticModel.SyntaxTree
+                        ? semanticModel
+                        : semanticModel.Compilation.GetSemanticModel(invocation.SyntaxTree);
+                    var calledMethod = model.GetSymbolInfo(invocation, ct);
+                    if (calledMethod.Symbol is IMethodSymbol ims)
                     {
-                        if (called_method.Symbol is IMethodSymbol ims)
+                        var syntaxReference = ims.DeclaringSyntaxReferences.FirstOrDefault();
+                        if (syntaxReference?.GetSyntax(ct) is MethodDeclarationSyntax definition && definition.Body is not null)
                         {
-                            var syntax_reference = ims.DeclaringSyntaxReferences.FirstOrDefault();
-                            if (syntax_reference != null)
-                            {
-                                if (syntax_reference.GetSyntax() is MethodDeclarationSyntax definition)
-                                {
-                                    AnalyzeStatements(compilation, context, for_keyword, definition!.Body!.Statements, ref level, ref saw_key);
-                                }
-                            }
+                            AnalyzeStatements(semanticModel, diagnostics, forKeyword, definition.Body.Statements, ref level, ref sawKey, ct);
                         }
                     }
                 }
             }
-        }
-        public void Initialize(IncrementalGeneratorInitializationContext context)
-        {
-            // Register a syntax receiver that will be created for each generation pass
-            IncrementalValuesProvider<MethodDeclarationSyntax> methods = context.SyntaxProvider.CreateSyntaxProvider(
-                predicate: static (syntax_node, _) => syntax_node is MethodDeclarationSyntax method && method.Identifier.ToString() == "BuildRenderTree",
-                transform: static (context, _) => context.Node as MethodDeclarationSyntax)
-                .Where(static m => m is not null)!;
-            // Register a syntax receiver that will be created for each generation pass
-            IncrementalValuesProvider<ParenthesizedLambdaExpressionSyntax> lambdas = context.SyntaxProvider.CreateSyntaxProvider(
-                predicate: static (syntax_node, _) => syntax_node is ParenthesizedLambdaExpressionSyntax lambda
-                    && lambda.ParameterList.Parameters.Count == 1
-                    && lambda.ParameterList.Parameters[0].Identifier.ToString().Contains("builder")
-                    && lambda.Body is BlockSyntax,
-                transform: static (context, _) => context.Node as ParenthesizedLambdaExpressionSyntax)
-                .Where(static m => m is not null)!;
-
-
-            IncrementalValueProvider<(Compilation, ImmutableArray<MethodDeclarationSyntax>)> compilationAndMethods = context.CompilationProvider.Combine(methods.Collect());
-            context.RegisterSourceOutput(compilationAndMethods, static (spc, source) => Execute(source.Item1, source.Item2, spc));
-            IncrementalValueProvider<(Compilation, ImmutableArray<ParenthesizedLambdaExpressionSyntax>)> compilationAndLambdas = context.CompilationProvider.Combine(lambdas.Collect());
-            context.RegisterSourceOutput(compilationAndLambdas, static (spc, source) => Execute(source.Item1, source.Item2, spc));
         }
     }
 }

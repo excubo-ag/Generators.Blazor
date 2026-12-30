@@ -3,8 +3,8 @@ using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using System;
 using System.Collections.Generic;
-using System.Collections.Immutable;
 using System.Linq;
+using System.Threading;
 
 namespace Excubo.Generators.Blazor
 {
@@ -35,211 +35,264 @@ namespace Excubo.Generators.Blazor
             defaultSeverity: DiagnosticSeverity.Info,
             isEnabledByDefault: true,
             description: "No software is perfect...");
-        public static void Execute(Compilation compilation, ImmutableArray<MethodDeclarationSyntax> methods, SourceProductionContext context)
+
+        public void Initialize(IncrementalGeneratorInitializationContext context)
         {
+            var methodDiagnostics = context.SyntaxProvider
+                .CreateSyntaxProvider(
+                    predicate: static (syntaxNode, _) => syntaxNode is MethodDeclarationSyntax method
+                        && method.Identifier.ValueText == "BuildRenderTree"
+                        && method.Body is not null,
+                    transform: static (ctx, ct) => AnalyzeMethod((MethodDeclarationSyntax)ctx.Node, ctx.SemanticModel, ct))
+                .Where(static d => !d.IsEmpty);
+
+            var lambdaDiagnostics = context.SyntaxProvider
+                .CreateSyntaxProvider(
+                    predicate: static (syntaxNode, _) => syntaxNode is ParenthesizedLambdaExpressionSyntax lambda
+                        && lambda.ParameterList.Parameters.Count == 1
+                        && lambda.ParameterList.Parameters[0].Identifier.ValueText.Contains("builder")
+                        && lambda.Body is BlockSyntax,
+                    transform: static (ctx, ct) => AnalyzeLambda((ParenthesizedLambdaExpressionSyntax)ctx.Node, ctx.SemanticModel, ct))
+                .Where(static d => !d.IsEmpty);
+
+            context.RegisterSourceOutput(methodDiagnostics, static (spc, diagnostics) => ReportDiagnostics(spc, diagnostics));
+            context.RegisterSourceOutput(lambdaDiagnostics, static (spc, diagnostics) => ReportDiagnostics(spc, diagnostics));
+        }
+
+        private static void ReportDiagnostics(SourceProductionContext context, EquatableArray<DiagnosticInfo> diagnostics)
+        {
+            foreach (var diagnostic in diagnostics)
+            {
+                context.ReportDiagnostic(diagnostic.ToDiagnostic());
+            }
+        }
+
+        private static EquatableArray<DiagnosticInfo> AnalyzeMethod(MethodDeclarationSyntax method, SemanticModel semanticModel, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (method.Body is null)
+            {
+                return EquatableArray<DiagnosticInfo>.Empty;
+            }
+
+            var diagnostics = new List<DiagnosticInfo>();
             try
             {
-                foreach (var method in methods.Where(m => m.Body != null))
-                {
-                    AnalyzeRenderTreeMethod(compilation, context, method.Body!.Statements);
-                }
+                AnalyzeRenderTreeMethod(semanticModel, diagnostics, method.Body.Statements, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch (Exception e)
             {
-                context.ReportDiagnostic(Diagnostic.Create(FatalError, null, nameof(RequiredParameterAnalyzer), "a method", e.StackTrace));
+                diagnostics.Add(new DiagnosticInfo(FatalError, null, nameof(RequiredParameterAnalyzer), "a method", e.StackTrace));
             }
+
+            return diagnostics.Count == 0 ? EquatableArray<DiagnosticInfo>.Empty : diagnostics.ToEquatableArray();
         }
-        public static void Execute(Compilation compilation, ImmutableArray<ParenthesizedLambdaExpressionSyntax> methods, SourceProductionContext context)
+
+        private static EquatableArray<DiagnosticInfo> AnalyzeLambda(ParenthesizedLambdaExpressionSyntax lambda, SemanticModel semanticModel, CancellationToken ct)
         {
+            ct.ThrowIfCancellationRequested();
+            if (lambda.Body is not BlockSyntax block)
+            {
+                return EquatableArray<DiagnosticInfo>.Empty;
+            }
+
+            var diagnostics = new List<DiagnosticInfo>();
             try
             {
-                foreach (var lambda in methods)
-                {
-                    AnalyzeRenderTreeMethod(compilation, context, (lambda.Body as BlockSyntax)!.Statements);
-                }
+                AnalyzeRenderTreeMethod(semanticModel, diagnostics, block.Statements, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch (Exception e)
             {
-                context.ReportDiagnostic(Diagnostic.Create(FatalError, null, nameof(RequiredParameterAnalyzer), "a lambda", e.StackTrace));
+                diagnostics.Add(new DiagnosticInfo(FatalError, null, nameof(RequiredParameterAnalyzer), "a lambda", e.StackTrace));
+            }
+
+            return diagnostics.Count == 0 ? EquatableArray<DiagnosticInfo>.Empty : diagnostics.ToEquatableArray();
+        }
+
+        private static void AnalyzeRenderTreeMethod(SemanticModel semanticModel, List<DiagnosticInfo> diagnostics, SyntaxList<StatementSyntax> statements, CancellationToken ct)
+        {
+            var currentComponents = new Stack<(SyntaxNode? SyntaxNode, INamedTypeSymbol? Symbol, Dictionary<string, InvocationExpressionSyntax>? AssignedParameters)>();
+            AnalyzeStatements(semanticModel, diagnostics, statements, ref currentComponents, ct);
+        }
+
+        private static void AnalyzeStatements(
+            SemanticModel semanticModel,
+            List<DiagnosticInfo> diagnostics,
+            SyntaxList<StatementSyntax> statements,
+            ref Stack<(SyntaxNode? SyntaxNode, INamedTypeSymbol? Symbol, Dictionary<string, InvocationExpressionSyntax>? AssignedParameters)> currentComponents,
+            CancellationToken ct)
+        {
+            foreach (var invocation in statements.SelectMany(static s => s.RecurseExpressions()).Select(static s => s.Expression).OfType<InvocationExpressionSyntax>())
+            {
+                ct.ThrowIfCancellationRequested();
+                AnalyzeInvocation(semanticModel, diagnostics, invocation, ref currentComponents, ct);
             }
         }
 
-        private static void AnalyzeRenderTreeMethod(Compilation compilation, SourceProductionContext context, SyntaxList<StatementSyntax> statements)
+        private static SemanticModel GetSemanticModel(SemanticModel rootModel, SyntaxTree targetTree)
         {
-            var current_component = new Stack<(SyntaxNode? SyntaxNode, INamedTypeSymbol? Symbol, Dictionary<string, InvocationExpressionSyntax>? AssignedParameters)>();
-            AnalyzeStatements(compilation, context, statements, ref current_component);
+            return targetTree == rootModel.SyntaxTree ? rootModel : rootModel.Compilation.GetSemanticModel(targetTree);
         }
 
-        private static void AnalyzeStatements(Compilation compilation, SourceProductionContext context, SyntaxList<StatementSyntax> statements, ref Stack<(SyntaxNode? SyntaxNode, INamedTypeSymbol? Symbol, Dictionary<string, InvocationExpressionSyntax>? AssignedParameters)> current_components)
+        private static void AnalyzeInvocation(
+            SemanticModel semanticModel,
+            List<DiagnosticInfo> diagnostics,
+            InvocationExpressionSyntax invocation,
+            ref Stack<(SyntaxNode? SyntaxNode, INamedTypeSymbol? Symbol, Dictionary<string, InvocationExpressionSyntax>? AssignedParameters)> currentComponents,
+            CancellationToken ct)
         {
-            foreach (var invokation in statements.SelectMany(s => s.RecurseExpressions()).Select(s => s.Expression).OfType<InvocationExpressionSyntax>())
+            if (invocation.Expression is MemberAccessExpressionSyntax maes)
             {
-                AnalyzeInvokation(compilation, context, invokation, ref current_components);
-            }
-        }
-
-        private static void AnalyzeInvokation(Compilation compilation, SourceProductionContext context, InvocationExpressionSyntax invokation, ref Stack<(SyntaxNode? SyntaxNode, INamedTypeSymbol? Symbol, Dictionary<string, InvocationExpressionSyntax>? AssignedParameters)> current_components)
-        {
-            if (invokation.Expression is MemberAccessExpressionSyntax maes)
-            {
-                if (maes.Name.ToString().StartsWith("OpenComponent"))
+                var memberName = maes.Name.ToString();
+                if (memberName.StartsWith("OpenComponent", StringComparison.Ordinal))
                 {
                     if (maes.Name is GenericNameSyntax gns)
                     {
-                        var type_arg = gns.TypeArgumentList.Arguments[0];
-                        var comp = compilation.GetSemanticModel(type_arg.SyntaxTree).GetSymbolInfo(type_arg);
-                        if (comp.Symbol is INamedTypeSymbol comp_symbol)
+                        var typeArg = gns.TypeArgumentList.Arguments[0];
+                        var comp = GetSemanticModel(semanticModel, typeArg.SyntaxTree).GetSymbolInfo(typeArg, ct);
+                        if (comp.Symbol is INamedTypeSymbol compSymbol)
                         {
-                            current_components.Push((invokation, comp_symbol, new Dictionary<string, InvocationExpressionSyntax>()));
+                            currentComponents.Push((invocation, compSymbol, new Dictionary<string, InvocationExpressionSyntax>()));
                         }
                         else
                         {
-                            current_components.Push((null, null, null));
+                            currentComponents.Push((null, null, null));
                         }
                     }
                     else
                     {
-                        current_components.Push((null, null, null));
+                        currentComponents.Push((null, null, null));
                     }
                 }
-                else if (maes.Name.ToString() == "CloseComponent")
+                else if (memberName == "CloseComponent")
                 {
                     try
                     {
-                        var (node, component, assigned_parameters) = current_components.Peek();
-                        if (component != null)
+                        var (node, component, assignedParameters) = currentComponents.Peek();
+                        if (component is not null && assignedParameters is not null)
                         {
-                            Func<IPropertySymbol, bool> parameter_condition = component.GetAttributes().Any(a => a.AttributeClass!.Name == "ParametersAreRequiredByDefault" || a.AttributeClass.Name == "ParametersAreRequiredByDefaultAttribute")
-                                ? (ps) => true
-                                : (ps) => ps.GetAttributes().Any(a => a.AttributeClass!.Name == "Required" || a.AttributeClass.Name == "RequiredAttribute");
+                            Func<IPropertySymbol, bool> parameterCondition = component.GetAttributes().Any(static a => a.AttributeClass is not null && (a.AttributeClass.Name == "ParametersAreRequiredByDefault" || a.AttributeClass.Name == "ParametersAreRequiredByDefaultAttribute"))
+                                ? static _ => true
+                                : static ps => ps.GetAttributes().Any(static a => a.AttributeClass is not null && (a.AttributeClass.Name == "Required" || a.AttributeClass.Name == "RequiredAttribute"));
+
                             var bases = component.GetTypeHierarchy().Where(t => !SymbolEqualityComparer.Default.Equals(t, component));
-                            var members = component.GetMembers() // members of the type itself
-                                .Concat(bases.SelectMany(t => t.GetMembers().Where(m => m.DeclaredAccessibility != Accessibility.Private))) // plus accessible members of any base
+                            var members = component.GetMembers()
+                                .Concat(bases.SelectMany(static t => t.GetMembers().Where(static m => m.DeclaredAccessibility != Accessibility.Private)))
                                 .Distinct(SymbolEqualityComparer.Default);
-                            var component_params = members
+                            var componentParams = members
                                 .OfType<IPropertySymbol>()
-                                .Where(ps => ps.GetAttributes().Any(a => a.AttributeClass!.Name == "Parameter" || a.AttributeClass.Name == "ParameterAttribute"))
+                                .Where(static ps => ps.GetAttributes().Any(static a => a.AttributeClass is not null && (a.AttributeClass.Name == "Parameter" || a.AttributeClass.Name == "ParameterAttribute")))
                                 .ToList();
-                            var catch_all_parameter = component_params.FirstOrDefault(p =>
+                            var catchAllParameter = componentParams.FirstOrDefault(static p =>
                             {
-                                var parameter_attr = p.GetAttributes().FirstOrDefault(a => a.AttributeClass!.Name.StartsWith("Parameter"));
-                                return parameter_attr != null && parameter_attr.NamedArguments.Any(n => n.Key == "CaptureUnmatchedValues" && n.Value.Value is bool v && v);
+                                var parameterAttr = p.GetAttributes().FirstOrDefault(static a => a.AttributeClass is not null && a.AttributeClass.Name.StartsWith("Parameter", StringComparison.Ordinal));
+                                return parameterAttr is not null && parameterAttr.NamedArguments.Any(static n => n.Key == "CaptureUnmatchedValues" && n.Value.Value is bool v && v);
                             });
-                            var missing_parameters = component_params.Where(p => p != catch_all_parameter).Where(parameter_condition).Select(ps => ps.Name).Except(assigned_parameters.Keys);
-                            foreach (var missing_parameter in missing_parameters)
+
+                            var missingParameters = componentParams
+                                .Where(p => !SymbolEqualityComparer.Default.Equals(p, catchAllParameter))
+                                .Where(parameterCondition)
+                                .Select(static ps => ps.Name)
+                                .Except(assignedParameters.Keys);
+
+                            foreach (var missingParameter in missingParameters)
                             {
-                                context.ReportDiagnostic(Diagnostic.Create(MissingRequiredParameter, node!.GetLocation(), component.Name, missing_parameter));
+                                diagnostics.Add(new DiagnosticInfo(MissingRequiredParameter, node!.GetLocation(), component.Name, missingParameter));
                             }
-                            if (catch_all_parameter == null)
+
+                            if (catchAllParameter is null)
                             {
-                                foreach (var kv in assigned_parameters)
+                                var validParamNames = new HashSet<string>(componentParams.Select(static ps => ps.Name));
+                                foreach (var kv in assignedParameters)
                                 {
-                                    var name = kv.Key;
-                                    var p = kv.Value;
-                                    if (!component_params.Select(ps => ps.Name).Contains(name))
+                                    if (!validParamNames.Contains(kv.Key))
                                     {
-                                        context.ReportDiagnostic(Diagnostic.Create(ParameterTooMuch, p!.GetLocation(), component.Name, name));
+                                        diagnostics.Add(new DiagnosticInfo(ParameterTooMuch, kv.Value.GetLocation(), component.Name, kv.Key));
                                     }
                                 }
                             }
                         }
+
                         try
                         {
-                            current_components.Pop();
+                            currentComponents.Pop();
                         }
-                        catch (Exception e)
+                        catch (Exception)
                         {
-                            context.ReportDiagnostic(Diagnostic.Create(FatalError, invokation.GetLocation(), nameof(RequiredParameterAnalyzer), invokation.ToString(), "stack peek for CloseComponent"));
+                            diagnostics.Add(new DiagnosticInfo(FatalError, invocation.GetLocation(), nameof(RequiredParameterAnalyzer), invocation.ToString(), "stack peek for CloseComponent"));
                         }
                     }
-                    catch (Exception e)
+                    catch (Exception)
                     {
-                        context.ReportDiagnostic(Diagnostic.Create(FatalError, invokation.GetLocation(), nameof(RequiredParameterAnalyzer), invokation.ToString(), "stack pop for CloseComponent"));
+                        diagnostics.Add(new DiagnosticInfo(FatalError, invocation.GetLocation(), nameof(RequiredParameterAnalyzer), invocation.ToString(), "stack pop for CloseComponent"));
                     }
                 }
-                else if (maes.Name.ToString().StartsWith("OpenElement"))
+                else if (memberName.StartsWith("OpenElement", StringComparison.Ordinal))
                 {
-                    current_components.Push((null, null, null));
+                    currentComponents.Push((null, null, null));
                 }
-                else if (maes.Name.ToString() == "CloseElement")
+                else if (memberName == "CloseElement")
                 {
                     try
                     {
-                        current_components.Pop();
+                        currentComponents.Pop();
                     }
-                    catch (Exception e)
+                    catch (Exception)
                     {
-                        context.ReportDiagnostic(Diagnostic.Create(FatalError, invokation.GetLocation(), nameof(RequiredParameterAnalyzer), invokation.ToString(), "stack pop for CloseElement"));
+                        diagnostics.Add(new DiagnosticInfo(FatalError, invocation.GetLocation(), nameof(RequiredParameterAnalyzer), invocation.ToString(), "stack pop for CloseElement"));
                     }
                 }
-                else if (maes.Name.ToString() == "AddAttribute")
+                else if (memberName == "AddAttribute")
                 {
                     try
                     {
-                        var (node, component, assigned_parameters) = current_components.Peek();
-                        if (component != null && invokation.ArgumentList.Arguments.Count >= 2)
+                        var (_, component, assignedParameters) = currentComponents.Peek();
+                        if (component is not null && assignedParameters is not null && invocation.ArgumentList.Arguments.Count >= 2)
                         {
-                            var name_argument = invokation.ArgumentList.Arguments[1];
-                            if (name_argument.Expression is LiteralExpressionSyntax les)
+                            var nameArgument = invocation.ArgumentList.Arguments[1];
+                            if (nameArgument.Expression is LiteralExpressionSyntax les)
                             {
-                                assigned_parameters!.Add(les.Token.ValueText, invokation);
+                                assignedParameters.Add(les.Token.ValueText, invocation);
                             }
-                            else if (name_argument.Expression is InvocationExpressionSyntax nameof_ies)
+                            else if (nameArgument.Expression is InvocationExpressionSyntax nameofIes)
                             {
-                                var nameof_op = compilation.GetSemanticModel(nameof_ies.SyntaxTree).GetOperation(nameof_ies);
-                                var nameof_result = nameof_op!.ConstantValue.Value as string;
-                                assigned_parameters!.Add(nameof_result!, invokation);
+                                var nameofOp = GetSemanticModel(semanticModel, nameofIes.SyntaxTree).GetOperation(nameofIes, ct);
+                                var nameofResult = nameofOp?.ConstantValue.Value as string;
+                                assignedParameters.Add(nameofResult!, invocation);
                             }
                         }
                     }
-                    catch (Exception e)
+                    catch (OperationCanceledException)
                     {
-                        context.ReportDiagnostic(Diagnostic.Create(FatalError, invokation.GetLocation(), nameof(RequiredParameterAnalyzer), invokation.ToString(), "stack peek for AddAttribute"));
+                        throw;
+                    }
+                    catch (Exception)
+                    {
+                        diagnostics.Add(new DiagnosticInfo(FatalError, invocation.GetLocation(), nameof(RequiredParameterAnalyzer), invocation.ToString(), "stack peek for AddAttribute"));
                     }
                 }
-                else if (invokation.ArgumentList.Arguments.Any(a => a.Expression is IdentifierNameSyntax ins && ins.Identifier.ToString().Contains("builder")))
+                else if (invocation.ArgumentList.Arguments.Any(static a => a.Expression is IdentifierNameSyntax ins && ins.Identifier.ValueText.Contains("builder")))
                 {
-                    var model = compilation.GetSemanticModel(invokation.SyntaxTree);
-                    var called_method = model.GetSymbolInfo(invokation);
-                    if (called_method.Symbol != null && called_method.Symbol.Kind is SymbolKind.Method)
+                    var model = GetSemanticModel(semanticModel, invocation.SyntaxTree);
+                    var calledMethod = model.GetSymbolInfo(invocation, ct);
+                    if (calledMethod.Symbol is IMethodSymbol ims)
                     {
-                        if (called_method.Symbol is IMethodSymbol ims)
+                        var syntaxReference = ims.DeclaringSyntaxReferences.FirstOrDefault();
+                        if (syntaxReference?.GetSyntax(ct) is MethodDeclarationSyntax definition && definition.Body is not null)
                         {
-                            var syntax_reference = ims.DeclaringSyntaxReferences.FirstOrDefault();
-                            if (syntax_reference != null)
-                            {
-                                if (syntax_reference.GetSyntax() is MethodDeclarationSyntax definition)
-                                {
-                                    AnalyzeStatements(compilation, context, definition!.Body!.Statements, ref current_components);
-                                }
-                            }
+                            AnalyzeStatements(semanticModel, diagnostics, definition.Body.Statements, ref currentComponents, ct);
                         }
                     }
                 }
             }
-        }
-
-        public void Initialize(IncrementalGeneratorInitializationContext context)
-        {
-            // Register a syntax receiver that will be created for each generation pass
-            IncrementalValuesProvider<MethodDeclarationSyntax> methods = context.SyntaxProvider.CreateSyntaxProvider(
-                predicate: static (syntax_node, _) => syntax_node is MethodDeclarationSyntax method && method.Identifier.ToString() == "BuildRenderTree",
-                transform: static (context, _) => context.Node as MethodDeclarationSyntax)
-                .Where(static m => m is not null)!;
-            // Register a syntax receiver that will be created for each generation pass
-            IncrementalValuesProvider<ParenthesizedLambdaExpressionSyntax> lambdas = context.SyntaxProvider.CreateSyntaxProvider(
-                predicate: static (syntax_node, _) => syntax_node is ParenthesizedLambdaExpressionSyntax lambda
-                    && lambda.ParameterList.Parameters.Count == 1
-                    && lambda.ParameterList.Parameters[0].Identifier.ToString().Contains("builder")
-                    && lambda.Body is BlockSyntax,
-                transform: static (context, _) => context.Node as ParenthesizedLambdaExpressionSyntax)
-                .Where(static m => m is not null)!;
-
-
-            IncrementalValueProvider<(Compilation, ImmutableArray<MethodDeclarationSyntax>)> compilationAndMethods = context.CompilationProvider.Combine(methods.Collect());
-            context.RegisterSourceOutput(compilationAndMethods, static (spc, source) => Execute(source.Item1, source.Item2, spc));
-            IncrementalValueProvider<(Compilation, ImmutableArray<ParenthesizedLambdaExpressionSyntax>)> compilationAndLambdas = context.CompilationProvider.Combine(lambdas.Collect());
-            context.RegisterSourceOutput(compilationAndLambdas, static (spc, source) => Execute(source.Item1, source.Item2, spc));
         }
     }
 }

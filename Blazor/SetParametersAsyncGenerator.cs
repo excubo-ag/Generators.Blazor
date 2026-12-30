@@ -1,15 +1,18 @@
 ﻿using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using System;
 using System.Collections.Generic;
-using System.Collections.Immutable;
 using System.Linq;
+using System.Threading;
 
 namespace Excubo.Generators.Blazor
 {
     [Generator]
     public partial class SetParametersAsyncGenerator : IIncrementalGenerator
     {
+        private const string PositiveAttributeMetadataName = "Excubo.Generators.Blazor.GenerateSetParametersAsyncAttribute";
+        private const string NegativeAttributeMetadataName = "Excubo.Generators.Blazor.DoNotGenerateSetParametersAsyncAttribute";
+
         private static readonly DiagnosticDescriptor ParameterNameConflict = new DiagnosticDescriptor(
             id: "BB0001",
             title: "Parameter name conflict",
@@ -21,44 +24,146 @@ namespace Excubo.Generators.Blazor
 
         public void Initialize(IncrementalGeneratorInitializationContext context)
         {
-            // Register a syntax receiver that will be created for each generation pass
-            IncrementalValuesProvider<ClassDeclarationSyntax> classDeclarations = context.SyntaxProvider.CreateSyntaxProvider(
-                predicate: static (syntax_node, _) => syntax_node is ClassDeclarationSyntax classDeclarationSyntax && classDeclarationSyntax.AttributeLists.Count > 0,
-                transform: static (context, _) => context.Node as ClassDeclarationSyntax)
-                .Where(static m => m is not null)!;
-            IncrementalValueProvider<(Compilation, ImmutableArray<ClassDeclarationSyntax>)> compilationAndClasses
-    = context.CompilationProvider.Combine(classDeclarations.Collect());
-            context.RegisterSourceOutput(compilationAndClasses, static (spc, source) => Execute(source.Item1, source.Item2, spc));
+            var components = context.SyntaxProvider
+                .ForAttributeWithMetadataName(
+                    fullyQualifiedMetadataName: PositiveAttributeMetadataName,
+                    predicate: static (syntaxNode, _) => syntaxNode is ClassDeclarationSyntax classDecl && classDecl.Identifier.ValueText != "_Imports",
+                    transform: static (ctx, ct) => TransformComponent(ctx, ct))
+                .Where(static m => m is not null)
+                .Select(static (m, _) => m!.Value);
+
+            var headers = components.Select(static (m, _) => m.Header);
+            context.RegisterSourceOutput(headers, static (spc, header) => GenerateOverrideSource(spc, header));
+
+            var implementations = components.Select(static (m, _) => m.Implementation);
+            context.RegisterSourceOutput(implementations, static (spc, impl) => GenerateImplementationSource(spc, impl));
+
+            var diagnostics = components
+                .Select(static (m, _) => m.Diagnostics)
+                .Where(static d => !d.IsEmpty);
+            context.RegisterSourceOutput(diagnostics, static (spc, diags) =>
+            {
+                foreach (var diag in diags)
+                {
+                    spc.ReportDiagnostic(diag.ToDiagnostic());
+                }
+            });
         }
 
-        public static void Execute(Compilation compilation, ImmutableArray<ClassDeclarationSyntax> classes, SourceProductionContext context)
+        private static ComponentToGenerate? TransformComponent(GeneratorAttributeSyntaxContext ctx, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            if (ctx.TargetSymbol is not INamedTypeSymbol classSymbol || classSymbol.Name == "_Imports")
+            {
+                return null;
+            }
+
+            var compilation = ctx.SemanticModel.Compilation;
+            var positiveAttributeSymbol = compilation.GetTypeByMetadataName(PositiveAttributeMetadataName);
+            var negativeAttributeSymbol = compilation.GetTypeByMetadataName(NegativeAttributeMetadataName);
+            if (positiveAttributeSymbol is null)
+            {
+                return null;
+            }
+
+            var attributes = classSymbol.GetAttributes();
+            if (negativeAttributeSymbol is not null
+                && attributes.Any(ad => SymbolEqualityComparer.Default.Equals(ad.AttributeClass, negativeAttributeSymbol)))
+            {
+                return null;
+            }
+
+            // Ensure partial classes with [GenerateSetParametersAsync] on multiple partial declarations only emit once.
+            var firstPositiveAttr = attributes.FirstOrDefault(ad => SymbolEqualityComparer.Default.Equals(ad.AttributeClass, positiveAttributeSymbol));
+            if (firstPositiveAttr?.ApplicationSyntaxReference is { } attrSyntaxRef)
+            {
+                if (attrSyntaxRef.SyntaxTree != ctx.TargetNode.SyntaxTree
+                    || attrSyntaxRef.GetSyntax(ct).Parent?.Parent != ctx.TargetNode)
+                {
+                    return null;
+                }
+            }
+
+            var forceExactMatch = attributes.Any(static a => a.NamedArguments.Any(static na => na.Key == "RequireExactMatch" && na.Value.Value is bool v && v));
+            var namespaceName = classSymbol.ContainingNamespace.ToDisplayString();
+            var className = classSymbol.Name;
+            var typeParameters = string.Join(", ", classSymbol.TypeArguments.Select(static t => t.Name));
+            typeParameters = string.IsNullOrEmpty(typeParameters) ? typeParameters : "<" + typeParameters + ">";
+            var displayName = classSymbol.ToDisplayString();
+
+            var bases = classSymbol.GetTypeHierarchy().Where(t => !SymbolEqualityComparer.Default.Equals(t, classSymbol));
+            var members = classSymbol.GetMembers()
+                .Concat(bases.SelectMany(static t => t.GetMembers().Where(static m => m.DeclaredAccessibility != Accessibility.Private)))
+                .Distinct(SymbolEqualityComparer.Default);
+
+            var parameterSymbols = members
+                .OfType<IPropertySymbol>()
+                .Where(static ps => !ps.IsReadOnly)
+                .Where(static ps => ps.GetAttributes().Any(static a =>
+                    a.AttributeClass is not null && (
+                        a.AttributeClass.Name == "Parameter"
+                        || a.AttributeClass.Name == "ParameterAttribute"
+                        || a.AttributeClass.Name == "CascadingParameter"
+                        || a.AttributeClass.Name == "CascadingParameterAttribute")))
+                .ToList();
+
+            ct.ThrowIfCancellationRequested();
+
+            var diagnosticList = new List<DiagnosticInfo>();
+            var nameConflicts = parameterSymbols
+                .GroupBy(static ps => ps.Name.ToLowerInvariant())
+                .Where(static g => g.Count() > 1);
+            foreach (var conflict in nameConflicts)
+            {
+                var conflictingParameters = conflict.ToList();
+                foreach (var parameter in conflictingParameters)
+                {
+                    var thisName = parameter.Name;
+                    var conflictingName = conflictingParameters.Select(static p => p.Name).FirstOrDefault(n => n != thisName);
+                    foreach (var location in parameter.Locations)
+                    {
+                        diagnosticList.Add(new DiagnosticInfo(ParameterNameConflict, location, thisName, conflictingName));
+                    }
+                }
+            }
+
+            var catchAllParameter = parameterSymbols.FirstOrDefault(static p =>
+            {
+                var parameterAttr = p.GetAttributes().FirstOrDefault(static a => a.AttributeClass is not null && a.AttributeClass.Name.StartsWith("Parameter", StringComparison.Ordinal));
+                return parameterAttr is not null && parameterAttr.NamedArguments.Any(static n => n.Key == "CaptureUnmatchedValues" && n.Value.Value is bool v && v);
+            });
+
+            var regularParameters = parameterSymbols
+                .Where(p => !SymbolEqualityComparer.Default.Equals(p, catchAllParameter))
+                .Select(static p => new ParameterModel(p.Name, p.Type.ToDisplayString()))
+                .ToEquatableArray();
+
+            var header = new ComponentHeaderModel(displayName, namespaceName, className, typeParameters);
+            var implementation = new ComponentImplementationModel(
+                displayName,
+                namespaceName,
+                className,
+                typeParameters,
+                forceExactMatch,
+                regularParameters,
+                catchAllParameter?.Name);
+
+            return new ComponentToGenerate(header, implementation, diagnosticList.ToEquatableArray());
+        }
+
+        private static void GenerateOverrideSource(SourceProductionContext context, ComponentHeaderModel header)
         {
             // https://github.com/dotnet/AspNetCore.Docs/blob/1e199f340780f407a685695e6c4d953f173fa891/aspnetcore/blazor/webassembly-performance-best-practices.md#implement-setparametersasync-manually
-
-            var candidate_classes = GetCandidateClasses(classes, compilation);
-
-            foreach (var class_symbol in candidate_classes.Distinct(SymbolEqualityComparer.Default).Cast<INamedTypeSymbol>())
-            {
-                GenerateSetParametersAsyncMethod(context, class_symbol);
-            }
-        }
-
-        private static void GenerateSetParametersAsyncMethod(SourceProductionContext context, INamedTypeSymbol class_symbol)
-        {
-            var force_exact_match = class_symbol.GetAttributes().Any(a => a.NamedArguments.Any(na => na.Key == "RequireExactMatch" && na.Value.Value is bool v && v));
-            var namespaceName = class_symbol.ContainingNamespace.ToDisplayString();
-            var type_kind = class_symbol.TypeKind switch { TypeKind.Class => "class", TypeKind.Interface => "interface", _ => "struct" };
-            var type_parameters = string.Join(", ", class_symbol.TypeArguments.Select(t => t.Name));
-            type_parameters = string.IsNullOrEmpty(type_parameters) ? type_parameters : "<" + type_parameters + ">";
-            context.AddCode(class_symbol.ToDisplayString() + "_override.cs", $@"
+            context.AddCode(header.DisplayName + "_override.cs", $@"
 using Microsoft.AspNetCore.Components;
 using System.Threading.Tasks;
 
 #pragma warning disable CS0162
 #pragma warning disable CS8632
-namespace {namespaceName}
+namespace {header.NamespaceName}
 {{
-    public partial class {class_symbol.Name}{type_parameters}
+    public partial class {header.ClassName}{header.TypeParameters}
     {{
         public override Task SetParametersAsync(ParameterView parameters)
         {{
@@ -75,46 +180,18 @@ namespace {namespaceName}
 #pragma warning restore CS8632
 #pragma warning restore CS0162
 ");
-            var bases = class_symbol.GetTypeHierarchy().Where(t => !SymbolEqualityComparer.Default.Equals(t, class_symbol));
-            var members = class_symbol.GetMembers() // members of the type itself
-                .Concat(bases.SelectMany(t => t.GetMembers().Where(m => m.DeclaredAccessibility != Accessibility.Private))) // plus accessible members of any base
-                .Distinct(SymbolEqualityComparer.Default);
-            var property_symbols = members.OfType<IPropertySymbol>();
-            var writable_property_symbols = property_symbols.Where(ps => !ps.IsReadOnly);
-            var parameter_symbols = writable_property_symbols
-                .Where(ps => ps.GetAttributes().Any(a => false
-                || a.AttributeClass!.Name == "Parameter"
-                || a.AttributeClass.Name == "ParameterAttribute"
-                || a.AttributeClass.Name == "CascadingParameter"
-                || a.AttributeClass.Name == "CascadingParameterAttribute"
-            ));
-            var name_conflicts = parameter_symbols.GroupBy(ps => ps.Name.ToLowerInvariant()).Where(g => g.Count() > 1);
-            foreach (var conflict in name_conflicts)
-            {
-                var key = conflict.Key;
-                var conflicting_parameters = conflict.ToList();
-                foreach (var parameter in conflicting_parameters)
-                {
-                    var this_name = parameter.Name;
-                    var conflicting_name = conflicting_parameters.Select(p => p.Name).FirstOrDefault(n => n != this_name);
-                    foreach (var location in parameter.Locations)
-                    {
-                        context.ReportDiagnostic(Diagnostic.Create(ParameterNameConflict, location, this_name, conflicting_name));
-                    }
-                }
-            }
-            var all = parameter_symbols.ToList();
-            var catch_all_parameter = parameter_symbols.FirstOrDefault(p =>
-            {
-                var parameter_attr = p.GetAttributes().FirstOrDefault(a => a.AttributeClass!.Name.StartsWith("Parameter"));
-                return parameter_attr != null && parameter_attr.NamedArguments.Any(n => n.Key == "CaptureUnmatchedValues" && n.Value.Value is bool v && v);
-            });
-            var lower_case_match_cases = parameter_symbols.Except(new[] { catch_all_parameter }).Select(p => $"case \"{p.Name.ToLowerInvariant()}\": this.{p.Name} = ({p.Type.ToDisplayString()}) value; break;");
-            var lower_case_match_default = catch_all_parameter == null ? @"default: throw new ArgumentException($""Unknown parameter: {name}"");" : $@"
+        }
+
+        private static void GenerateImplementationSource(SourceProductionContext context, ComponentImplementationModel model)
+        {
+            var lowerCaseMatchCases = model.Parameters.Select(static p => $"case \"{p.Name.ToLowerInvariant()}\": this.{p.Name} = ({p.TypeDisplayString}) value; break;");
+            var lowerCaseMatchDefault = model.CatchAllParameterName is null
+                ? @"default: throw new ArgumentException($""Unknown parameter: {name}"");"
+                : $@"
 default:
 {{
-    this.{catch_all_parameter.Name} ??= new System.Collections.Generic.Dictionary<string, object>();
-    var writable_dict = this.{catch_all_parameter.Name} as System.Collections.Generic.Dictionary<string, object>;
+    this.{model.CatchAllParameterName} ??= new System.Collections.Generic.Dictionary<string, object>();
+    var writable_dict = this.{model.CatchAllParameterName} as System.Collections.Generic.Dictionary<string, object>;
     if (!writable_dict.ContainsKey(name))
     {{
         writable_dict.Add(name, value);
@@ -126,21 +203,21 @@ default:
     break;
 }}";
 
-            var exact_match_cases = parameter_symbols.Except(new[] { catch_all_parameter }).Select(p => $"case \"{p!.Name}\": this.{p.Name} = ({p.Type.ToDisplayString()}) value; break;");
-            string exact_match_default;
-            if (force_exact_match)
+            var exactMatchCases = model.Parameters.Select(static p => $"case \"{p.Name}\": this.{p.Name} = ({p.TypeDisplayString}) value; break;");
+            string exactMatchDefault;
+            if (model.ForceExactMatch)
             {
-                if (catch_all_parameter == null) // exact matches are forced, and we do not have a catch-all parameter, therefore we need to throw on unmatched parameter
+                if (model.CatchAllParameterName is null)
                 {
-                    exact_match_default = @"default: { throw new ArgumentException($""Unknown parameter: {name}""); }";
+                    exactMatchDefault = @"default: { throw new ArgumentException($""Unknown parameter: {name}""); }";
                 }
-                else // exact matches are forced, and we DO have a catch-all parameter, therefore we simply add that unmatched parameter to the dictionary
+                else
                 {
-                    exact_match_default = $@"
+                    exactMatchDefault = $@"
 default:
 {{
-    this.{catch_all_parameter.Name} ??= new System.Collections.Generic.Dictionary<string, object>();
-    var writable_dict = this.{catch_all_parameter.Name} as System.Collections.Generic.Dictionary<string, object>;
+    this.{model.CatchAllParameterName} ??= new System.Collections.Generic.Dictionary<string, object>();
+    var writable_dict = this.{model.CatchAllParameterName} as System.Collections.Generic.Dictionary<string, object>;
     if (!writable_dict.ContainsKey(name))
     {{
         writable_dict.Add(name, value);
@@ -155,34 +232,34 @@ default:
             }
             else
             {
-                // exact matches are not forced, so if there is no exact match, we fall back to compare it in lower case
-                exact_match_default = $@"
+                exactMatchDefault = $@"
 default:
 {{
     switch (name.ToLowerInvariant())
     {{
-        {string.Join("\n", lower_case_match_cases)}
-        {lower_case_match_default}
+        {string.Join("\n", lowerCaseMatchCases)}
+        {lowerCaseMatchDefault}
     }}
     break;
 }}
 ";
             }
-            context.AddCode(class_symbol.ToDisplayString() + "_implementation.cs", $@"
+
+            context.AddCode(model.DisplayName + "_implementation.cs", $@"
 using System;
 
 #pragma warning disable CS0162
 #pragma warning disable CS8632
-namespace {namespaceName}
+namespace {model.NamespaceName}
 {{
-    public partial class {class_symbol.Name}{type_parameters}
+    public partial class {model.ClassName}{model.TypeParameters}
     {{
         private void BlazorImplementation__WriteSingleParameter(string name, object value)
         {{
             switch (name)
             {{
-                {string.Join("\n", exact_match_cases)}
-                {exact_match_default}
+                {string.Join("\n", exactMatchCases)}
+                {exactMatchDefault}
             }}
         }}
     }}
@@ -191,37 +268,26 @@ namespace {namespaceName}
 #pragma warning restore CS0162");
         }
 
-        /// <summary>
-        /// Enumerate methods with at least one Group attribute
-        /// </summary>
-        /// <param name="receiver"></param>
-        /// <param name="compilation"></param>
-        /// <returns></returns>
-        private static IEnumerable<INamedTypeSymbol> GetCandidateClasses(ImmutableArray<ClassDeclarationSyntax> classes, Compilation compilation)
-        {
-            var positiveAttributeSymbol = compilation.GetTypeByMetadataName("Excubo.Generators.Blazor.GenerateSetParametersAsyncAttribute");
-            var negativeAttributeSymbol = compilation.GetTypeByMetadataName("Excubo.Generators.Blazor.DoNotGenerateSetParametersAsyncAttribute");
+        private readonly record struct ParameterModel(string Name, string TypeDisplayString);
 
-            // loop over the candidate methods, and keep the ones that are actually annotated
-            foreach (var class_declaration in classes)
-            {
-                var model = compilation.GetSemanticModel(class_declaration.SyntaxTree);
-                var class_symbol = model.GetDeclaredSymbol(class_declaration);
-                if (class_symbol is null)
-                {
-                    continue;
-                }
-                if (class_symbol.Name == "_Imports")
-                {
-                    continue;
-                }
-                var attributes = class_symbol.GetAttributes();
-                if (attributes.Any(ad => ad.AttributeClass != null && ad.AttributeClass.Equals(positiveAttributeSymbol, SymbolEqualityComparer.Default))
-                    && !attributes.Any(ad => ad.AttributeClass != null && ad.AttributeClass.Equals(negativeAttributeSymbol, SymbolEqualityComparer.Default)))
-                {
-                    yield return class_symbol;
-                }
-            }
-        }
+        private readonly record struct ComponentHeaderModel(
+            string DisplayName,
+            string NamespaceName,
+            string ClassName,
+            string TypeParameters);
+
+        private readonly record struct ComponentImplementationModel(
+            string DisplayName,
+            string NamespaceName,
+            string ClassName,
+            string TypeParameters,
+            bool ForceExactMatch,
+            EquatableArray<ParameterModel> Parameters,
+            string? CatchAllParameterName);
+
+        private readonly record struct ComponentToGenerate(
+            ComponentHeaderModel Header,
+            ComponentImplementationModel Implementation,
+            EquatableArray<DiagnosticInfo> Diagnostics);
     }
 }

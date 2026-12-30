@@ -3,8 +3,8 @@ using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using System;
 using System.Collections.Generic;
-using System.Collections.Immutable;
 using System.Linq;
+using System.Threading;
 
 namespace Excubo.Generators.Blazor
 {
@@ -20,77 +20,88 @@ namespace Excubo.Generators.Blazor
             defaultSeverity: DiagnosticSeverity.Warning,
             isEnabledByDefault: true,
             description: "Lambdas may cause unnecessary re-rendering (see https://github.com/dotnet/aspnetcore/issues/18919).");
-        public static void Execute(Compilation compilation, ImmutableArray<InvocationExpressionSyntax> invocations, SourceProductionContext context)
+
+        public void Initialize(IncrementalGeneratorInitializationContext context)
         {
-            var rf = compilation.GetTypeByMetadataName("Microsoft.AspNetCore.Components.RenderFragment")!;
-            var ec = compilation.GetTypeByMetadataName("Microsoft.AspNetCore.Components.EventCallback")!;
-            var ect = compilation.GetTypeByMetadataName("Microsoft.AspNetCore.Components.EventCallback`1")!;
-            var rtb = compilation.GetTypeByMetadataName("Microsoft.AspNetCore.Components.Rendering.RenderTreeBuilder")!;
-            try
+            var diagnostics = context.SyntaxProvider
+                .CreateSyntaxProvider(
+                    predicate: static (syntaxNode, _) => syntaxNode is InvocationExpressionSyntax invocation
+                        && invocation.ArgumentList.Arguments.Count == 3
+                        && invocation.Expression is MemberAccessExpressionSyntax maes
+                        && maes.Name.ToString() == "AddAttribute",
+                    transform: static (ctx, ct) => AnalyzeInvocation((InvocationExpressionSyntax)ctx.Node, ctx.SemanticModel, ct))
+                .Where(static d => !d.IsEmpty);
+
+            context.RegisterSourceOutput(diagnostics, static (spc, diags) =>
             {
-                foreach (var invocation in invocations)
+                foreach (var diag in diags)
                 {
-                    AnalyzeInvokation(compilation, context, invocation, rf, rtb, ec, ect);
+                    spc.ReportDiagnostic(diag.ToDiagnostic());
                 }
-            }
-            catch (Exception e)
-            {
-                context.ReportDiagnostic(Diagnostic.Create(RequiredParameterAnalyzer.FatalError, null, nameof(LambdaEventCallbackAnalyzer), "an AddAttribute invocation", e.StackTrace));
-            }
+            });
         }
 
-        private static void AnalyzeInvokation(Compilation compilation, SourceProductionContext context, InvocationExpressionSyntax invokation, INamedTypeSymbol rf, INamedTypeSymbol rtb, INamedTypeSymbol ec, INamedTypeSymbol ect)
+        private static EquatableArray<DiagnosticInfo> AnalyzeInvocation(InvocationExpressionSyntax invocation, SemanticModel sm, CancellationToken ct)
         {
-            if (invokation.Expression is MemberAccessExpressionSyntax maes)
+            ct.ThrowIfCancellationRequested();
+
+            var diagnostics = new List<DiagnosticInfo>();
+            try
             {
-                // We know a few things so far:
-                // 1. this is a call to AddAttribute
-                // 2. there are three arguments
-                // 
-                // So this might be an AddAttribute(int, string, EventCallback)
-                // We're only interested in the last argument, because lambdas in there will be problematic
-                var value_argument = invokation.ArgumentList.Arguments[2];
-                var sm = compilation.GetSemanticModel(invokation.SyntaxTree);
-                if (!(sm.GetSymbolInfo(invokation).Symbol is IMethodSymbol invocation_ms))
+                if (invocation.Expression is MemberAccessExpressionSyntax)
                 {
-                    return;
-                }
-                var value_type = invocation_ms.Parameters[2].Type;
-                if (SymbolEqualityComparer.Default.Equals(value_type, ec)
-                 || SymbolEqualityComparer.Default.Equals(value_type.OriginalDefinition, ect))
-                {
-                    var lambda = value_argument.DescendantNodes().FirstOrDefault(n => n.IsKind(SyntaxKind.ParenthesizedLambdaExpression) || n.IsKind(SyntaxKind.SimpleLambdaExpression));
-                    if (lambda != null)
+                    var compilation = sm.Compilation;
+                    var rf = compilation.GetTypeByMetadataName("Microsoft.AspNetCore.Components.RenderFragment");
+                    var ec = compilation.GetTypeByMetadataName("Microsoft.AspNetCore.Components.EventCallback");
+                    var ect = compilation.GetTypeByMetadataName("Microsoft.AspNetCore.Components.EventCallback`1");
+                    var rtb = compilation.GetTypeByMetadataName("Microsoft.AspNetCore.Components.Rendering.RenderTreeBuilder");
+
+                    if (sm.GetSymbolInfo(invocation, ct).Symbol is not IMethodSymbol invocationMs || invocationMs.Parameters.Length < 3)
                     {
-                        var dataFlow = sm.AnalyzeDataFlow(lambda);
-                        var capturedVariables = dataFlow.Captured;
-                        if (!capturedVariables.Any())
+                        return EquatableArray<DiagnosticInfo>.Empty;
+                    }
+
+                    var valueType = invocationMs.Parameters[2].Type;
+                    if (SymbolEqualityComparer.Default.Equals(valueType, ec)
+                        || SymbolEqualityComparer.Default.Equals(valueType.OriginalDefinition, ect))
+                    {
+                        var valueArgument = invocation.ArgumentList.Arguments[2];
+                        var lambda = valueArgument
+                            .DescendantNodes()
+                            .FirstOrDefault(static n => n.IsKind(SyntaxKind.ParenthesizedLambdaExpression) || n.IsKind(SyntaxKind.SimpleLambdaExpression));
+                        if (lambda is not null)
                         {
-                            return;
+                            var dataFlow = sm.AnalyzeDataFlow(lambda);
+                            if (dataFlow is null || !dataFlow.Captured.Any())
+                            {
+                                return EquatableArray<DiagnosticInfo>.Empty;
+                            }
+
+                            var symbol = sm.GetSymbolInfo(lambda, ct);
+                            if (symbol.Symbol is IMethodSymbol ms
+                                && ms.Parameters.Length == 1
+                                && (SymbolEqualityComparer.Default.Equals(ms.ReturnType, rf)
+                                    || SymbolEqualityComparer.Default.Equals(ms.Parameters[0].Type, rtb)))
+                            {
+                                // Exclude lambdas that are just RenderFragments (e.g. ChildContent) or RenderFragment<T> (i.e. templates)
+                                return EquatableArray<DiagnosticInfo>.Empty;
+                            }
+
+                            diagnostics.Add(new DiagnosticInfo(LambdaUsedParameter, lambda.GetLocation(), invocation.ArgumentList.Arguments[1].ToString()));
                         }
-                        var symbol = sm.GetSymbolInfo(lambda);
-                        if (symbol.Symbol is IMethodSymbol ms && ms.Parameters.Length == 1 && (SymbolEqualityComparer.Default.Equals(ms.ReturnType, rf) || SymbolEqualityComparer.Default.Equals(ms.Parameters[0].Type, rtb)))
-                        {
-                            // this is to exclude lambdas that are just RenderFragments (e.g. ChildContent) or RenderFragment<T> (i.e. templates)
-                            return;
-                        }
-                        context.ReportDiagnostic(Diagnostic.Create(LambdaUsedParameter, lambda.GetLocation(), invokation.ArgumentList.Arguments[1].ToString()));
                     }
                 }
             }
-        }
-        public void Initialize(IncrementalGeneratorInitializationContext context)
-        {
-            // Register a syntax receiver that will be created for each generation pass
-            IncrementalValuesProvider<InvocationExpressionSyntax> invocations = context.SyntaxProvider.CreateSyntaxProvider(
-                predicate: static (syntax_node, _) => syntax_node is InvocationExpressionSyntax invocation &&
-                    invocation.ArgumentList.Arguments.Count == 3 &&
-                    invocation.Expression is MemberAccessExpressionSyntax maes &&
-                    maes.Name.ToString() == "AddAttribute",
-                transform: static (context, _) => context.Node as InvocationExpressionSyntax)
-                .Where(static m => m is not null)!;
-            IncrementalValueProvider<(Compilation, ImmutableArray<InvocationExpressionSyntax>)> compilationAndInvocations = context.CompilationProvider.Combine(invocations.Collect());
-            context.RegisterSourceOutput(compilationAndInvocations, static (spc, source) => Execute(source.Item1, source.Item2, spc));
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception e)
+            {
+                diagnostics.Add(new DiagnosticInfo(RequiredParameterAnalyzer.FatalError, null, nameof(LambdaEventCallbackAnalyzer), "an AddAttribute invocation", e.StackTrace));
+            }
+
+            return diagnostics.Count == 0 ? EquatableArray<DiagnosticInfo>.Empty : diagnostics.ToEquatableArray();
         }
     }
 }
